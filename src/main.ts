@@ -5,7 +5,8 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { Channel } from "mygo-runtime";
 // Library and its types are generated from library.go by `mygo generate`.
 import { Library, type Asset, type CheckProgress, type Progress, type Updates } from "./mygo";
-import { CLASSES, classLabel, groupItems, kitLabel } from "./groups";
+import { classLabel, groupItems, kitLabel } from "./groups";
+import { filterItems, normalizeQuery, remoteQueryFor } from "./search";
 import { initSidebarResize } from "./sidebar";
 import { initAppUpdates } from "./app-updates";
 
@@ -298,13 +299,21 @@ async function remove(item: Asset) {
 
 // --- the list ---
 
+let remoteSearch: { query: string; ids: Set<string> } | null = null;
+const remoteSearchCache = new Map<string, Set<string>>();
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let searchRun = 0;
+
 function visible() {
-  const q = $<HTMLInputElement>("search").value.trim().toLowerCase();
+  const q = normalizeQuery($<HTMLInputElement>("search").value);
   const kit = $<HTMLSelectElement>("kit").value;
   const cls = $<HTMLSelectElement>("cls").value;
-  return items.filter(
-    (i) => (!q || i.title.toLowerCase().includes(q) || i.id.includes(q)) && (!kit || i.kit === kit) && (!cls || i.class === cls),
-  );
+  return filterItems(items, {
+    query: q,
+    kit,
+    cls,
+    remoteIds: remoteSearch?.query === q ? remoteSearch.ids : null,
+  });
 }
 
 function card(i: Asset) {
@@ -355,8 +364,8 @@ async function reload(selectId?: string) {
   render();
   if (!items.length) {
     activeId = null;
-    setEmpty(`还没有模型<br><button class="primary" id="emptyDownload">从 polyfork.dev 下载</button>`);
-    $("emptyDownload").onclick = openDownload;
+    setEmpty(`还没有模型<br><button class="primary" id="emptyUpdates">更新模型</button>`);
+    $("emptyUpdates").onclick = openUpdates;
     return;
   }
   const pick =
@@ -364,105 +373,15 @@ async function reload(selectId?: string) {
   if (pick.id !== activeId || !current) show(pick);
 }
 
-// --- downloading ---
-
-const dialog = $<HTMLDialogElement>("download");
-let kitsLoaded = false;
-let downloading: AbortController | null = null;
-
-let catalog: { total: number; bytes: number } | null = null;
-const gb = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
-
-function syncAll() {
-  const all = $<HTMLInputElement>("dlAll").checked;
-  for (const id of ["dlKit", "dlQuery", "dlClass", "dlLimit"]) $<HTMLInputElement>(id).disabled = all;
-}
-
-async function openDownload() {
-  $("dlError").hidden = true;
-  dialog.showModal();
-  Library.catalog()
-    .then((c) => {
-      catalog = c;
-      $("dlAllInfo").textContent = `（约 ${c.total.toLocaleString()} 个 · 约 ${gb(c.bytes)}）`;
-    })
-    .catch(() => {});
-  if (kitsLoaded) return;
-  fillSelect($("dlClass"), Object.keys(CLASSES).map((c) => [c, classLabel(c)]));
-  try {
-    const kits = await Library.kits();
-    const sel = $<HTMLSelectElement>("dlKit");
-    for (const k of kits) sel.append(new Option(`${k.title}（${k.parts} 个${k.status === "published" ? "" : "，更新中"}）`, k.id));
-    kitsLoaded = true;
-  } catch (err) {
-    showDlError(`读取套件列表失败：${err}`);
-  }
-}
-
-function showDlError(msg: string) {
-  $("dlError").hidden = false;
-  $("dlError").textContent = msg;
-}
-
-$("downloadForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (downloading) return;
-  $("dlError").hidden = true;
-  const all = $<HTMLInputElement>("dlAll").checked;
-  if (all && !confirm(`将下载全部${catalog ? ` ${catalog.total.toLocaleString()} 个模型，约 ${gb(catalog.bytes)}` : "模型"}。已有的会跳过，中途可以停止。继续？`)) return;
-  const opts = {
-    all: all || undefined,
-    kit: $<HTMLSelectElement>("dlKit").value || undefined,
-    query: $<HTMLInputElement>("dlQuery").value.trim() || undefined,
-    class: $<HTMLSelectElement>("dlClass").value || undefined,
-    limit: Number($<HTMLInputElement>("dlLimit").value) || undefined,
-  };
-  const progress = new Channel<Progress>();
-  downloading = new AbortController();
-  // Closing the channel cancels the Go side's context at once.
-  downloading.signal.addEventListener("abort", () => progress.close());
-  $<HTMLButtonElement>("dlStart").disabled = true;
-  $("dlCancel").textContent = "停止";
-  $("dlProgress").hidden = false;
-  $("dlBar").style.width = "0";
-  $("dlStatus").textContent = "正在查询…";
-  const failed: string[] = [];
-  let skipped = 0;
-  const done = Library.download(opts, progress);
-  try {
-    for await (const p of progress) {
-      if (downloading.signal.aborted) break;
-      $("dlBar").style.width = p.total ? `${(p.done / p.total) * 100}%` : "0";
-      if (p.error) failed.push(p.title || p.id || "");
-      if (p.skipped) skipped++;
-      $("dlStatus").textContent = p.id ? `${p.done} / ${p.total} · ${p.title}${p.cached ? "（已有）" : ""}` : `共 ${p.total} 个`;
-    }
-    const total = await done;
-    $("dlStatus").textContent = `完成，资料库里现在有 ${total} 个模型` + (failed.length ? `，${failed.length} 个失败` : "") + (skipped ? `，${skipped} 个暂不可用，已跳过` : "");
-    if (failed.length) showDlError(`失败：${failed.slice(0, 10).join("、")}${failed.length > 10 ? ` 等 ${failed.length} 个` : ""}`);
-  } catch (err) {
-    if (!downloading.signal.aborted) showDlError(String(err));
-  } finally {
-    downloading = null;
-    $<HTMLButtonElement>("dlStart").disabled = false;
-    $("dlCancel").textContent = "关闭";
-    await reload();
-  }
-});
-
-$("dlCancel").onclick = () => {
-  if (downloading) {
-    downloading.abort();
-    $("dlStatus").textContent = "已停止";
-  } else dialog.close();
-};
-
 // --- updates ---
+
+type UpState = "checking" | "ready" | "syncing" | "done" | "check-error" | "sync-error";
 
 const upDialog = $<HTMLDialogElement>("updates");
 let updates: Updates | null = null;
 let updating: AbortController | null = null;
 let compared = false;
+let upState: UpState = "checking";
 // Reject results from a dialog the user has canceled, including catalogue reads.
 let checkRun = 0;
 
@@ -482,14 +401,28 @@ function upDetails(text: string) {
   $("upDetails").textContent = text;
 }
 
-// Every new model and every changed download is included, regardless of kit.
-function upSelection() {
-  return updates ? [...new Set([...updates.changed, ...updates.new].map((i) => i.id))] : [];
-}
-
 function upSync() {
-  const canUpdate = !!updates && (upSelection().length > 0 || (!compared && items.length > 0));
-  $<HTMLButtonElement>("upStart").disabled = !canUpdate || !!updating;
+  const actions = $("upActions");
+  const closeBtn = $<HTMLButtonElement>("upClose");
+  const cancelBtn = $<HTMLButtonElement>("upCancel");
+  const startBtn = $<HTMLButtonElement>("upStart");
+  if (upState === "done") {
+    actions.hidden = true;
+    closeBtn.hidden = false;
+    closeBtn.focus();
+    return;
+  }
+  actions.hidden = false;
+  closeBtn.hidden = true;
+  if (upState === "check-error" || upState === "sync-error") {
+    cancelBtn.textContent = "关闭";
+    startBtn.textContent = "重试";
+    startBtn.disabled = false;
+    return;
+  }
+  cancelBtn.textContent = "取消";
+  startBtn.textContent = "更新";
+  startBtn.disabled = upState !== "ready";
 }
 
 async function openUpdates() {
@@ -498,6 +431,7 @@ async function openUpdates() {
   const run = ++checkRun;
   updates = null;
   compared = false;
+  upState = "checking";
   upError(null);
   upDetails("");
   $("upProgress").hidden = true;
@@ -507,24 +441,40 @@ async function openUpdates() {
     const u = await Library.checkUpdates();
     if (run !== checkRun) return;
     updates = u;
+    if (u.new.length === 0 && items.length === 0) {
+      $("upStatus").textContent = "没有可下载的模型。";
+      upState = "done";
+      upSync();
+      return;
+    }
+    upState = "ready";
     $("upStatus").textContent = u.new.length ? `发现 ${u.new.length.toLocaleString()} 个新模型。` : "没有新模型。";
-    upDetails(items.length ? "更新全部新模型，并自动检查和更新已有模型。" : u.new.length ? "下载全部新模型。" : "");
+    upDetails(items.length ? (u.new.length ? "先下载全部新模型，再检查已有模型是否有更新。" : "检查已有模型是否有更新。") : "下载全部新模型。");
     upSync();
   } catch (err) {
     if (run === checkRun) {
+      upState = "check-error";
       $("upStatus").textContent = "检查更新失败，请稍后重新检查。";
       upError(err instanceof Error ? err.message : String(err));
+      upSync();
     }
   }
 }
 
 $("updatesForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!updates || updating) return;
+  if (updating) return;
+  if (upState === "check-error") {
+    void openUpdates();
+    return;
+  }
+  if (!updates) return;
   const u = updates;
   const run = checkRun;
+  const hadExisting = items.length > 0;
   const controller = new AbortController();
   updating = controller;
+  upState = "syncing";
   upError(null);
   upDetails("");
   upSync();
@@ -548,8 +498,30 @@ $("updatesForm").addEventListener("submit", async (e) => {
     }
   }
 
+  const failed = new Map<string, string>();
+  const skipped = new Set<string>();
+  let attempted = 0;
+
+  async function runDownloadBatch(ids: string[], label: string) {
+    attempted += ids.length;
+    downloaded = true;
+    upBar(0, ids.length, label);
+    await stream((progress: Channel<Progress>) => Library.update(ids, progress), (p) => {
+      if (p.id && p.skipped) skipped.add(p.id);
+      else if (p.id && p.error) failed.set(p.id, `${p.title || p.id}：${p.error}`);
+      if (p.id) upBar(p.done, p.total, `${p.done} / ${p.total} · ${p.title || p.id}`);
+    });
+  }
+
   try {
-    if (!compared) {
+    const newIDs = [...new Set(u.new.map((i) => i.id))];
+    if (newIDs.length) {
+      $("upStatus").textContent = `正在下载 ${newIDs.length.toLocaleString()} 个新模型…`;
+      await runDownloadBatch(newIDs, "开始下载新模型…");
+      u.new = u.new.filter((i) => failed.has(i.id));
+    }
+
+    if (!compared && hadExisting) {
       $("upStatus").textContent = "正在检查已有模型…";
       upBar(0, items.length, "正在比对已下载的模型…");
       u.changed = await stream(Library.checkChanged, (p: CheckProgress) => {
@@ -557,42 +529,44 @@ $("updatesForm").addEventListener("submit", async (e) => {
       });
       compared = true;
     }
-    const ids = upSelection();
-    if (!ids.length) {
-      $("upStatus").textContent = "所有模型都是最新的。";
-      return;
+
+    const changedIDs = [...new Set(u.changed.map((i) => i.id))].filter((id) => !failed.has(id));
+    if (changedIDs.length) {
+      $("upStatus").textContent = `正在更新 ${changedIDs.length.toLocaleString()} 个已有模型…`;
+      await runDownloadBatch(changedIDs, "开始更新已有模型…");
+      u.changed = u.changed.filter((i) => failed.has(i.id));
     }
-    $("upStatus").textContent = `正在更新 ${ids.length.toLocaleString()} 个模型…`;
-    upBar(0, ids.length, "开始下载…");
-    downloaded = true;
-    const failed = new Map<string, string>();
-    const skipped = new Set<string>();
-    await stream((progress: Channel<Progress>) => Library.update(ids, progress), (p) => {
-      if (p.id && p.skipped) skipped.add(p.id);
-      else if (p.id && p.error) failed.set(p.id, `${p.title || p.id}：${p.error}`);
-      if (p.id) upBar(p.done, p.total, `${p.done} / ${p.total} · ${p.title || p.id}`);
-    });
-    const count = ids.length - failed.size - skipped.size;
-    $("upStatus").textContent = failed.size
-      ? `已更新 ${count.toLocaleString()} 个模型，${failed.size} 个失败。`
-      : `更新完成，已更新 ${count.toLocaleString()} 个模型。`;
+
+    if (attempted === 0) {
+      $("upStatus").textContent = "所有模型都是最新的。";
+      upState = "done";
+    } else if (failed.size > 0) {
+      const count = attempted - failed.size - skipped.size;
+      $("upStatus").textContent = `已更新 ${count.toLocaleString()} 个模型，${failed.size} 个失败。`;
+      upError(`以下模型更新失败，可点击“重试”：\n${[...failed.values()].slice(0, 10).join("\n")}`);
+      upState = "sync-error";
+    } else {
+      const count = attempted - skipped.size;
+      $("upStatus").textContent = `更新完成，已更新 ${count.toLocaleString()} 个模型。`;
+      upState = "done";
+    }
     if (skipped.size) upDetails(`${skipped.size} 个模型的源文件暂不可用，已跳过。`);
-    if (failed.size) upError(`以下模型更新失败，可点击“更新”重试：\n${[...failed.values()].slice(0, 10).join("\n")}`);
-    // Keep only genuine failures for a retry. Unavailable source files are
-    // checked again the next time the user checks the site's catalogue.
-    u.changed = u.changed.filter((i) => failed.has(i.id));
-    u.new = u.new.filter((i) => failed.has(i.id));
   } catch (err) {
     if (!controller.signal.aborted && run === checkRun) {
-      $("upStatus").textContent = "更新未完成，可点击“更新”重试。";
+      $("upStatus").textContent = "更新未完成，可点击“重试”。";
       upError(err instanceof Error ? err.message : String(err));
+      upState = "sync-error";
     }
   } finally {
     updating = null;
-    if (run === checkRun) $("upProgress").hidden = true;
-    upSync();
+    if (run === checkRun) {
+      $("upProgress").hidden = true;
+      upSync();
+    }
     // Reload the model on screen too, in case it was one of those updated.
     if (downloaded) {
+      remoteSearch = null;
+      remoteSearchCache.clear();
       if (current) scene.remove(current);
       current = null;
       try {
@@ -609,15 +583,60 @@ function cancelUpdates() {
   updating?.abort();
   upDialog.close();
 }
+$("upClose").onclick = cancelUpdates;
 $("upCancel").onclick = cancelUpdates;
 upDialog.addEventListener("cancel", (e) => {
   e.preventDefault();
   cancelUpdates();
 });
+upDialog.addEventListener("click", (e) => {
+  if (updating || e.target !== upDialog) return;
+  const rect = upDialog.getBoundingClientRect();
+  const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  if (!inside) cancelUpdates();
+});
 
 // --- wiring ---
 
-$("search").addEventListener("input", render);
+$("search").addEventListener("input", () => {
+  const q = normalizeQuery($<HTMLInputElement>("search").value);
+  const rq = remoteQueryFor(q);
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  const run = ++searchRun;
+  if (!rq) {
+    remoteSearch = null;
+    render();
+    return;
+  }
+  const cached = remoteSearchCache.get(rq);
+  if (cached) {
+    remoteSearchCache.delete(rq);
+    remoteSearchCache.set(rq, cached);
+    remoteSearch = { query: q, ids: cached };
+    render();
+    return;
+  }
+  remoteSearch = null;
+  render();
+  searchTimer = setTimeout(async () => {
+    searchTimer = null;
+    try {
+      const ids = await Library.search(rq);
+      if (run !== searchRun || normalizeQuery($<HTMLInputElement>("search").value) !== q) return;
+      const set = new Set(ids);
+      if (remoteSearchCache.size >= 100) {
+        const oldest = remoteSearchCache.keys().next().value;
+        if (oldest !== undefined) remoteSearchCache.delete(oldest);
+      }
+      remoteSearchCache.set(rq, set);
+      remoteSearch = { query: q, ids: set };
+      render();
+    } catch {}
+  }, 250);
+});
 ["kit", "cls"].forEach((id) => $(id).addEventListener("change", render));
 for (const [id, fallback] of [["group", "kit"], ["sort", "updated"]] as const) {
   const select = $<HTMLSelectElement>(id);
@@ -634,7 +653,6 @@ for (const [id, fallback] of [["group", "kit"], ["sort", "updated"]] as const) {
     $("grid").scrollTop = 0;
   });
 }
-$("dlAll").onchange = syncAll;
 $<HTMLInputElement>("rotate").onchange = (e) => (controls.autoRotate = (e.target as HTMLInputElement).checked);
 $("wire").onchange = applyWire;
 $<HTMLInputElement>("gridToggle").onchange = (e) => gridHelper && (gridHelper.visible = (e.target as HTMLInputElement).checked);
@@ -677,12 +695,11 @@ window.addEventListener("click", (e) => {
   if (!wrap) $("moreMenu").hidden = true;
   if (wrap !== $("animWrap")) $("animMenu").hidden = true;
 });
-$("openDownload").onclick = openDownload;
 $("openFolder").onclick = () => Library.openFolder();
 $("openUpdates").onclick = openUpdates;
 const appUpdatesDialog = initAppUpdates();
 window.addEventListener("keydown", (e) => {
-  if (dialog.open || upDialog.open || appUpdatesDialog.open || ["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
+  if (upDialog.open || appUpdatesDialog.open || ["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
   if (e.key === " " && animIdx >= 0) {
     e.preventDefault();
     setAnimState(animIdx, !animPaused);

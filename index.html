@@ -10,8 +10,7 @@
     <aside id="sidebar">
       <div class="controls">
         <div class="row">
-          <input id="search" placeholder="搜索名称…" autocomplete="off" />
-          <button id="openDownload" class="primary" title="从 polyfork.dev 下载">＋ 下载</button>
+          <input id="search" placeholder="搜索模型…" autocomplete="off" />
         </div>
         <div class="row">
           <select id="kit"><option value="">全部套件</option></select>
@@ -72,32 +71,12 @@
       <div class="empty" id="empty">加载中…</div>
     </main>
 
-    <dialog id="download">
-      <form id="downloadForm" method="dialog">
-        <h2>从 polyfork.dev 下载</h2>
-        <p class="muted">免费的低多边形模型，GLB 格式，不需要账号。至少选一项。</p>
-        <label class="check"><input type="checkbox" id="dlAll" /> 全部下载 <span id="dlAllInfo"></span></label>
-        <label>套件
-          <select id="dlKit"><option value="">（不限）</option></select>
-        </label>
-        <label>搜索词 <input id="dlQuery" placeholder="例如 tree、car、chair" autocomplete="off" /></label>
-        <label>类别 <select id="dlClass"><option value="">（不限）</option></select></label>
-        <label>数量上限 <input id="dlLimit" type="number" min="0" placeholder="0 = 不限" /></label>
-        <div class="progress" id="dlProgress" hidden>
-          <div class="bar"><div id="dlBar"></div></div>
-          <div class="muted" id="dlStatus"></div>
-        </div>
-        <div class="error" id="dlError" hidden></div>
-        <div class="actions">
-          <button type="button" id="dlCancel">关闭</button>
-          <button type="submit" id="dlStart" class="primary">开始下载</button>
-        </div>
-      </form>
-    </dialog>
-
     <dialog id="updates" aria-labelledby="upTitle" aria-describedby="upStatus">
       <form id="updatesForm" method="dialog">
-        <h2 id="upTitle">更新模型</h2>
+        <div class="dialog-header">
+          <h2 id="upTitle">更新模型</h2>
+          <button type="button" id="upClose" class="dialog-close" aria-label="关闭" hidden>×</button>
+        </div>
         <p id="upStatus" role="status">正在读取网站目录…</p>
         <p class="muted" id="upDetails" hidden></p>
         <div class="progress" id="upProgress" hidden>
@@ -105,7 +84,7 @@
           <div class="muted" id="upProgressText"></div>
         </div>
         <div class="error" id="upError" role="alert" hidden></div>
-        <div class="actions">
+        <div class="actions" id="upActions">
           <button type="button" id="upCancel">取消</button>
           <button type="submit" id="upStart" class="primary" disabled>更新</button>
         </div>

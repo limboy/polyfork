@@ -348,26 +348,27 @@ dialog form {
 dialog p {
   margin: 0;
 }
-dialog label {
+.dialog-header {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-dialog label.check {
-  flex-direction: row;
   align-items: center;
-  gap: 6px;
-  color: var(--text);
-  font-size: 13px;
+  justify-content: space-between;
+  gap: 8px;
 }
-dialog label.check input {
-  width: auto;
-}
-dialog label.check span {
+.dialog-close {
+  border: 0;
+  background: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
   color: var(--muted);
-  font-size: 12px;
+  display: grid;
+  place-items: center;
+}
+.dialog-close:hover {
+  background: var(--bg);
+  color: var(--text);
 }
 #upDetails {
   font-size: 12px;
@@ -430,9 +431,6 @@ dialog label.check span {
 .release-notes a { color: var(--accent); }
 #appUpdateError { overflow-wrap: anywhere; }
 #appUpdates .actions { flex: none; }
-dialog label:has(:disabled) {
-  opacity: 0.45;
-}
 .progress .bar {
   height: 6px;
   border-radius: 3px;

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ type CheckProgress struct {
 
 // checkWorkers is how many HEAD requests CheckChanged makes at once: the
 // CDN takes most of a second to answer each.
-const checkWorkers = 24
+const checkWorkers = 48
 
 // CheckUpdates reads the catalogue on polyfork.dev and lists the models the
 // library lacks and the downloaded ones the site no longer lists. It does
@@ -86,6 +87,13 @@ func (l *Library) CheckUpdates(ctx context.Context) (Updates, error) {
 	return u, nil
 }
 
+type hashUpdate struct {
+	id    string
+	bytes int64
+	sum   string
+	mod   int64
+}
+
 // CheckChanged lists the downloaded models whose file on polyfork.dev
 // differs from theirs. The ETag of a GLB on the CDN is the MD5 of the file,
 // so a HEAD request and a hash of the local file tell, without
@@ -98,17 +106,28 @@ func (l *Library) CheckChanged(ctx context.Context, progress *mygo.Channel[Check
 	}
 	l.remoteMu.Lock()
 	known := l.remote
+	justSynced := maps.Clone(l.justSynced)
 	l.remoteMu.Unlock()
-	if known != nil {
+	if known != nil || len(justSynced) > 0 {
 		check = slices.DeleteFunc(check, func(a Asset) bool {
-			_, listed := known[a.ID]
-			return !listed
+			if known != nil {
+				if _, listed := known[a.ID]; !listed {
+					return true
+				}
+			}
+			if mod, ok := justSynced[a.ID]; ok {
+				if fi, err := os.Stat(filepath.Join(l.Folder(), a.GLB)); err == nil && fi.ModTime().UnixNano() == mod {
+					return true
+				}
+			}
+			return false
 		})
 	}
 	var (
 		mu      sync.Mutex
 		done    int
 		changed = []UpdateItem{}
+		hashes  []hashUpdate
 		wg      sync.WaitGroup
 		jobs    = make(chan Asset)
 	)
@@ -116,11 +135,14 @@ func (l *Library) CheckChanged(ctx context.Context, progress *mygo.Channel[Check
 	for range checkWorkers {
 		wg.Go(func() {
 			for a := range jobs {
-				c := l.changed(ctx, a)
+				c, hu := l.changedWithHash(ctx, a)
 				mu.Lock()
 				done++
 				if c {
 					changed = append(changed, UpdateItem{ID: a.ID, Title: a.Title, Kit: a.Kit})
+				}
+				if hu != nil {
+					hashes = append(hashes, *hu)
 				}
 				if done%20 == 0 || done == len(check) {
 					progress.Send(CheckProgress{Stage: "compare", Done: done, Total: len(check)})
@@ -140,7 +162,39 @@ func (l *Library) CheckChanged(ctx context.Context, progress *mygo.Channel[Check
 	}
 	close(jobs)
 	wg.Wait()
+	if ctx.Err() == nil && len(hashes) > 0 {
+		l.persistHashes(hashes)
+	}
 	return changed, ctx.Err()
+}
+
+func (l *Library) persistHashes(hashes []hashUpdate) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	all, err := l.readManifest()
+	if err != nil {
+		return
+	}
+	byID := make(map[string]Asset, len(all))
+	for _, a := range all {
+		byID[a.ID] = a
+	}
+	dirty := false
+	for _, h := range hashes {
+		a, ok := byID[h.id]
+		if !ok {
+			continue
+		}
+		if a.Bytes == h.bytes && a.MD5 == h.sum && a.MD5Mod == h.mod {
+			continue
+		}
+		a.Bytes, a.MD5, a.MD5Mod = h.bytes, h.sum, h.mod
+		byID[h.id] = a
+		dirty = true
+	}
+	if dirty {
+		_ = l.writeManifest(byID)
+	}
 }
 
 // Update downloads ids again, replacing the files the library has, or for
@@ -164,8 +218,13 @@ func (l *Library) Update(ctx context.Context, ids []string, progress *mygo.Chann
 	}
 	// The shared clips change as the site bakes more; refresh them with the
 	// models. The old copy keeps working if this fails.
-	l.fetchFile(ctx, clipsURL, clipsFile, true)
-	return l.fetchMany(ctx, remote, true, progress)
+	var clipsWG sync.WaitGroup
+	clipsWG.Go(func() {
+		_, _ = l.fetchFile(ctx, clipsURL, clipsFile, true)
+	})
+	n, err := l.fetchMany(ctx, remote, true, progress)
+	clipsWG.Wait()
+	return n, err
 }
 
 // rememberRemote keeps the catalogue CheckUpdates read for Update.
@@ -176,6 +235,7 @@ func (l *Library) rememberRemote(remote []remoteAsset) {
 	}
 	l.remoteMu.Lock()
 	l.remote = m
+	l.justSynced = nil
 	l.remoteMu.Unlock()
 }
 
@@ -183,20 +243,39 @@ func (l *Library) rememberRemote(remote []remoteAsset) {
 // one. Failures count as unchanged, so that a flaky network does not
 // suggest downloading everything again.
 func (l *Library) changed(ctx context.Context, a Asset) bool {
+	c, _ := l.changedWithHash(ctx, a)
+	return c
+}
+
+func (l *Library) changedWithHash(ctx context.Context, a Asset) (bool, *hashUpdate) {
 	resp, err := l.do(ctx, "HEAD", "https://polyfork.dev/cdn/"+url.PathEscape(a.ID)+".glb")
 	if err != nil {
-		return false
+		return false, nil
 	}
 	resp.Body.Close()
 	etag := strings.Trim(strings.TrimPrefix(resp.Header.Get("ETag"), "W/"), `"`)
 	if len(etag) != 32 {
-		return false // not an MD5: nothing to compare with
+		return false, nil // not an MD5: nothing to compare with
 	}
-	sum, err := l.md5(filepath.Join(l.Folder(), a.GLB))
+	path := filepath.Join(l.Folder(), a.GLB)
+	fi, err := os.Stat(path)
 	if err != nil {
-		return true // the file is missing or unreadable: download it again
+		return true, nil // the file is missing or unreadable: download it again
 	}
-	return !strings.EqualFold(sum, etag)
+	modNano := fi.ModTime().UnixNano()
+	if a.MD5 != "" && a.Bytes > 0 && a.MD5Mod != 0 && fi.Size() == a.Bytes && modNano == a.MD5Mod {
+		return !strings.EqualFold(a.MD5, etag), nil
+	}
+	sum, err := l.md5(path)
+	if err != nil {
+		return true, nil // the file is missing or unreadable: download it again
+	}
+	return !strings.EqualFold(sum, etag), &hashUpdate{
+		id:    a.ID,
+		bytes: fi.Size(),
+		sum:   sum,
+		mod:   modNano,
+	}
 }
 
 type fileSum struct {

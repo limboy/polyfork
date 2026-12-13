@@ -28,6 +28,8 @@ export interface Asset {
   glb: string;
   thumb?: string;
   bytes?: number;
+  md5?: string;
+  md5_mod?: number;
   /** UpdatedAt is the local GLB's modification time in Unix milliseconds. */
   updated_at?: number;
   /**
@@ -198,6 +200,13 @@ export const Library = {
   /** Remove deletes a downloaded model. */
   remove(id: string): Promise<void> {
     return call("Library.Remove", id);
+  },
+  /**
+   * Search queries polyfork.dev's catalogue and returns matching free asset IDs
+   * in relevance order. Queries with poor search coverage return an empty slice.
+   */
+  search(query: string): Promise<string[]> {
+    return call("Library.Search", query);
   },
   /**
    * Update downloads ids again, replacing the files the library has, or for

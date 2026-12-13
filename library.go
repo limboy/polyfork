@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,16 +42,48 @@ type Library struct {
 	kitMu     sync.Mutex
 	kitTitles map[string]string
 
-	remoteMu sync.Mutex
-	remote   map[string]remoteAsset // the catalogue as CheckUpdates last read it
+	remoteMu   sync.Mutex
+	remote     map[string]remoteAsset // the catalogue as CheckUpdates last read it
+	justSynced map[string]int64       // asset ID -> GLB modtime UnixNano written by fetchMany
+
+	searchMu    sync.Mutex
+	searchCache map[string]searchCacheEntry
 
 	sumMu sync.Mutex
 	sums  map[string]fileSum
 }
 
+type searchCacheEntry struct {
+	ids []string
+	at  time.Time
+}
+
+const (
+	catalogWorkers    = 8
+	searchPageWorkers = 6
+	maxSearchPages    = 10
+	fetchWorkers      = 12
+	searchCacheTTL    = 5 * time.Minute
+	searchCacheMax    = 128
+)
+
 // NewLibrary returns a library stored in the app's user data folder.
 func NewLibrary() *Library {
-	return &Library{client: &http.Client{Timeout: 2 * time.Minute}}
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
+		tr.MaxConnsPerHost = 64
+		tr.ForceAttemptHTTP2 = true
+		transport = tr
+	}
+	return &Library{
+		client: &http.Client{
+			Timeout:   2 * time.Minute,
+			Transport: transport,
+		},
+	}
 }
 
 // Asset is a downloaded model.
@@ -64,7 +99,9 @@ type Asset struct {
 	Page      string `json:"page,omitempty"`
 	GLB       string `json:"glb"`
 	Thumb     string `json:"thumb,omitempty"`
-	Bytes     int64  `json:"bytes,omitempty"`
+	Bytes  int64  `json:"bytes,omitempty"`
+	MD5    string `json:"md5,omitempty"`
+	MD5Mod int64  `json:"md5_mod,omitempty"`
 	// UpdatedAt is the local GLB's modification time in Unix milliseconds.
 	UpdatedAt int64 `json:"updated_at,omitempty"`
 	// Meta is the version of the metadata above; entries below metaVersion
@@ -213,11 +250,12 @@ func (l *Library) fetchMany(ctx context.Context, remote []remoteAsset, force boo
 		sendMu sync.Mutex
 		done   int
 		got    []Asset
+		synced = map[string]int64{}
 		wg     sync.WaitGroup
 		jobs   = make(chan remoteAsset)
 	)
 	progress.Send(Progress{Total: len(remote)})
-	for range 4 {
+	for range fetchWorkers {
 		wg.Go(func() {
 			for r := range jobs {
 				a, cached, err := l.fetchAsset(ctx, r, titles, force)
@@ -230,6 +268,9 @@ func (l *Library) fetchMany(ctx context.Context, remote []remoteAsset, force boo
 					p.Error = err.Error()
 				} else {
 					got = append(got, a)
+					if !cached && a.MD5Mod != 0 {
+						synced[a.ID] = a.MD5Mod
+					}
 				}
 				progress.Send(p)
 				sendMu.Unlock()
@@ -263,6 +304,14 @@ func (l *Library) fetchMany(ctx context.Context, remote []remoteAsset, force boo
 	}
 	if err := l.writeManifest(byID); err != nil {
 		return 0, err
+	}
+	if len(synced) > 0 {
+		l.remoteMu.Lock()
+		if l.justSynced == nil {
+			l.justSynced = make(map[string]int64, len(synced))
+		}
+		maps.Copy(l.justSynced, synced)
+		l.remoteMu.Unlock()
 	}
 	return len(byID), ctx.Err()
 }
@@ -337,7 +386,7 @@ func (l *Library) Refresh(ctx context.Context) (int, error) {
 				return
 			}
 			n := r.asset(titles)
-			n.GLB, n.Thumb, n.Bytes = a.GLB, a.Thumb, a.Bytes
+			n.GLB, n.Thumb, n.Bytes, n.MD5, n.MD5Mod = a.GLB, a.Thumb, a.Bytes, a.MD5, a.MD5Mod
 			if n.Bytes == 0 {
 				if fi, err := os.Stat(filepath.Join(l.Folder(), a.GLB)); err == nil {
 					n.Bytes = fi.Size()
@@ -425,35 +474,284 @@ type remoteAsset struct {
 	} `json:"download"`
 }
 
+func (l *Library) searchPage(ctx context.Context, opts DownloadOptions, page int) (int, []remoteAsset, error) {
+	q := url.Values{"free": {"1"}, "fields": {"compact"}, "per_page": {"100"}, "page": {fmt.Sprint(page)}}
+	if opts.Kit != "" {
+		q.Set("kit", opts.Kit)
+	}
+	if opts.Query != "" {
+		q.Set("q", opts.Query)
+	}
+	if opts.Class != "" {
+		q.Set("class", opts.Class)
+	}
+	var res struct {
+		Total  int           `json:"total"`
+		Assets []remoteAsset `json:"assets"`
+	}
+	if err := l.getJSON(ctx, apiBase+"/assets?"+q.Encode(), &res); err != nil {
+		return 0, nil, err
+	}
+	return res.Total, res.Assets, nil
+}
+
 func (l *Library) search(ctx context.Context, opts DownloadOptions) ([]remoteAsset, error) {
-	var all []remoteAsset
-	for page := 1; ; page++ {
-		q := url.Values{"free": {"1"}, "per_page": {"100"}, "page": {fmt.Sprint(page)}}
-		if opts.Kit != "" {
-			q.Set("kit", opts.Kit)
+	total, first, err := l.searchPage(ctx, opts, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) == 0 {
+		return nil, nil
+	}
+	target := total
+	if opts.Limit > 0 && (target == 0 || opts.Limit < target) {
+		target = opts.Limit
+	}
+	if len(first) >= target {
+		return dedupRemoteAssets([][]remoteAsset{first}, opts.Limit), nil
+	}
+
+	perPage := len(first)
+	pages := (target + perPage - 1) / perPage
+	byPage := make([][]remoteAsset, pages)
+	byPage[0] = first
+
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg      sync.WaitGroup
+		errMu   sync.Mutex
+		firstEr error
+		jobs    = make(chan int)
+	)
+	workers := min(catalogWorkers, pages-1)
+	for range workers {
+		wg.Go(func() {
+			for page := range jobs {
+				if pctx.Err() != nil {
+					continue
+				}
+				_, assets, err := l.searchPage(pctx, opts, page)
+				if err != nil {
+					errMu.Lock()
+					if firstEr == nil {
+						firstEr = err
+						cancel()
+					}
+					errMu.Unlock()
+					continue
+				}
+				byPage[page-1] = assets
+			}
+		})
+	}
+	for page := 2; page <= pages; page++ {
+		select {
+		case jobs <- page:
+		case <-pctx.Done():
 		}
-		if opts.Query != "" {
-			q.Set("q", opts.Query)
-		}
-		if opts.Class != "" {
-			q.Set("class", opts.Class)
-		}
-		var res struct {
-			Total  int           `json:"total"`
-			Assets []remoteAsset `json:"assets"`
-		}
-		if err := l.getJSON(ctx, apiBase+"/assets?"+q.Encode(), &res); err != nil {
-			return nil, err
-		}
-		all = append(all, res.Assets...)
-		if len(res.Assets) == 0 || len(all) >= res.Total || (opts.Limit > 0 && len(all) >= opts.Limit) {
+		if pctx.Err() != nil {
 			break
 		}
 	}
-	if opts.Limit > 0 && len(all) > opts.Limit {
-		all = all[:opts.Limit]
+	close(jobs)
+	wg.Wait()
+	if firstEr != nil {
+		return nil, firstEr
 	}
-	return all, nil
+	return dedupRemoteAssets(byPage, opts.Limit), nil
+}
+
+func dedupRemoteAssets(byPage [][]remoteAsset, limit int) []remoteAsset {
+	seen := map[string]struct{}{}
+	var all []remoteAsset
+	for _, assets := range byPage {
+		for _, r := range assets {
+			if _, ok := seen[r.ID]; ok {
+				continue
+			}
+			seen[r.ID] = struct{}{}
+			all = append(all, r)
+			if limit > 0 && len(all) >= limit {
+				return all
+			}
+		}
+	}
+	return all
+}
+
+// Search queries polyfork.dev's catalogue and returns matching free asset IDs
+// in relevance order. Queries with poor search coverage return an empty slice.
+func (l *Library) Search(ctx context.Context, query string) ([]string, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return []string{}, nil
+	}
+	key := strings.ToLower(q)
+	if ids, ok := l.cachedSearch(key); ok {
+		return ids, nil
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	total, coverage, first, err := l.searchQueryPage(sctx, q, 1)
+	if err != nil {
+		return nil, err
+	}
+	if coverage == "poor" || len(first) == 0 {
+		l.storeSearch(key, []string{})
+		return []string{}, nil
+	}
+
+	perPage := len(first)
+	pages := (total + perPage - 1) / perPage
+	if pages < 1 {
+		pages = 1
+	}
+	pages = min(maxSearchPages, pages)
+	byPage := make([][]string, pages)
+	byPage[0] = first
+
+	if pages > 1 {
+		pctx, pcancel := context.WithCancel(sctx)
+		defer pcancel()
+		var (
+			wg      sync.WaitGroup
+			errMu   sync.Mutex
+			firstEr error
+			jobs    = make(chan int)
+		)
+		workers := min(searchPageWorkers, pages-1)
+		for range workers {
+			wg.Go(func() {
+				for page := range jobs {
+					if pctx.Err() != nil {
+						continue
+					}
+					_, _, ids, err := l.searchQueryPage(pctx, q, page)
+					if err != nil {
+						errMu.Lock()
+						if firstEr == nil {
+							firstEr = err
+							pcancel()
+						}
+						errMu.Unlock()
+						continue
+					}
+					byPage[page-1] = ids
+				}
+			})
+		}
+		for page := 2; page <= pages; page++ {
+			select {
+			case jobs <- page:
+			case <-pctx.Done():
+			}
+			if pctx.Err() != nil {
+				break
+			}
+		}
+		close(jobs)
+		wg.Wait()
+		if firstEr != nil {
+			return nil, firstEr
+		}
+	}
+
+	seen := map[string]struct{}{}
+	ids := make([]string, 0, len(first))
+	for _, pageIDs := range byPage {
+		for _, id := range pageIDs {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	l.storeSearch(key, ids)
+	return slices.Clone(ids), nil
+}
+
+func (l *Library) searchQueryPage(ctx context.Context, query string, page int) (int, string, []string, error) {
+	q := url.Values{
+		"free":     {"1"},
+		"fields":   {"compact"},
+		"per_page": {"100"},
+		"page":     {fmt.Sprint(page)},
+		"q":        {query},
+	}
+	var res struct {
+		Total    int    `json:"total"`
+		Coverage string `json:"coverage"`
+		Assets   []struct {
+			ID string `json:"id"`
+		} `json:"assets"`
+	}
+	if err := l.getJSON(ctx, apiBase+"/assets?"+q.Encode(), &res); err != nil {
+		return 0, "", nil, err
+	}
+	ids := make([]string, len(res.Assets))
+	for i, a := range res.Assets {
+		ids[i] = a.ID
+	}
+	return res.Total, res.Coverage, ids, nil
+}
+
+func (l *Library) cachedSearch(key string) ([]string, bool) {
+	now := time.Now()
+	l.searchMu.Lock()
+	defer l.searchMu.Unlock()
+	if l.searchCache == nil {
+		return nil, false
+	}
+	entry, ok := l.searchCache[key]
+	if !ok {
+		return nil, false
+	}
+	if now.Sub(entry.at) > searchCacheTTL {
+		delete(l.searchCache, key)
+		return nil, false
+	}
+	if len(entry.ids) == 0 {
+		return []string{}, true
+	}
+	return slices.Clone(entry.ids), true
+}
+
+func (l *Library) storeSearch(key string, ids []string) {
+	now := time.Now()
+	l.searchMu.Lock()
+	defer l.searchMu.Unlock()
+	if l.searchCache == nil {
+		l.searchCache = map[string]searchCacheEntry{}
+	}
+	if _, exists := l.searchCache[key]; !exists && len(l.searchCache) >= searchCacheMax {
+		for k, v := range l.searchCache {
+			if now.Sub(v.at) > searchCacheTTL {
+				delete(l.searchCache, k)
+			}
+		}
+		if len(l.searchCache) >= searchCacheMax {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range l.searchCache {
+				if oldestKey == "" || v.at.Before(oldestAt) {
+					oldestKey, oldestAt = k, v.at
+				}
+			}
+			if oldestKey != "" {
+				delete(l.searchCache, oldestKey)
+			}
+		}
+	}
+	stored := []string{}
+	if len(ids) > 0 {
+		stored = slices.Clone(ids)
+	}
+	l.searchCache[key] = searchCacheEntry{ids: stored, at: now}
 }
 
 func (r remoteAsset) asset(titles map[string]string) Asset {
@@ -483,15 +781,41 @@ func (l *Library) fetchAsset(ctx context.Context, r remoteAsset, titles map[stri
 		thumbURL = "https://polyfork.dev/files/" + url.PathEscape(r.ID) + "/renders/hero.png"
 	}
 	a := r.asset(titles)
-	cached, err := l.fetchFile(ctx, glbURL, a.GLB, force)
+	var (
+		wg          sync.WaitGroup
+		cached      bool
+		glbSum      string
+		err         error
+		thumbCached bool
+		thumbErr    error
+	)
+	wg.Go(func() {
+		cached, glbSum, err = l.fetchFileHash(ctx, glbURL, a.GLB, force)
+	})
+	wg.Go(func() {
+		thumbCached, _, thumbErr = l.fetchFileHash(ctx, thumbURL, r.ID+".png", force)
+	})
+	wg.Wait()
 	if err != nil {
+		if thumbErr == nil && !thumbCached {
+			if _, statErr := os.Stat(filepath.Join(l.Folder(), a.GLB)); errors.Is(statErr, os.ErrNotExist) {
+				_ = os.Remove(filepath.Join(l.Folder(), r.ID+".png"))
+			}
+		}
 		return a, false, err
 	}
-	if _, err := l.fetchFile(ctx, thumbURL, r.ID+".png", force); err == nil {
+	if thumbErr == nil {
 		a.Thumb = r.ID + ".png"
 	}
-	if fi, err := os.Stat(filepath.Join(l.Folder(), a.GLB)); err == nil {
+	glbPath := filepath.Join(l.Folder(), a.GLB)
+	if fi, statErr := os.Stat(glbPath); statErr == nil {
 		a.Bytes = fi.Size()
+		a.MD5Mod = fi.ModTime().UnixNano()
+		if glbSum != "" {
+			a.MD5 = glbSum
+		} else if sum, md5Err := l.md5(glbPath); md5Err == nil {
+			a.MD5 = sum
+		}
 	}
 	return a, cached, nil
 }
@@ -499,34 +823,81 @@ func (l *Library) fetchAsset(ctx context.Context, r remoteAsset, titles map[stri
 // fetchFile downloads src to name in the library, unless it is there
 // already and force is false.
 func (l *Library) fetchFile(ctx context.Context, src, name string, force bool) (cached bool, err error) {
+	cached, _, err = l.fetchFileHash(ctx, src, name, force)
+	return cached, err
+}
+
+func (l *Library) fetchFileHash(ctx context.Context, src, name string, force bool) (cached bool, sum string, err error) {
 	dest := filepath.Join(l.Folder(), name)
 	if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 && !force {
-		return true, nil
+		return true, "", nil
 	}
-	resp, err := l.get(ctx, src)
+	resp, err := l.doWithRetry(ctx, http.MethodGet, src)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer resp.Body.Close()
 	tmp := dest + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	h := md5.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
 		f.Close()
 		os.Remove(tmp)
-		return false, err
+		return false, "", err
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
-		return false, err
+		return false, "", err
 	}
-	return false, os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		os.Remove(tmp)
+		return false, "", err
+	}
+	sum = hex.EncodeToString(h.Sum(nil))
+	if fi, err := os.Stat(dest); err == nil {
+		l.sumMu.Lock()
+		if l.sums == nil {
+			l.sums = map[string]fileSum{}
+		}
+		l.sums[dest] = fileSum{fi.Size(), fi.ModTime(), sum}
+		l.sumMu.Unlock()
+	}
+	return false, sum, nil
 }
 
 func (l *Library) get(ctx context.Context, u string) (*http.Response, error) {
-	return l.do(ctx, "GET", u)
+	return l.doWithRetry(ctx, http.MethodGet, u)
+}
+
+func retryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+func (l *Library) doWithRetry(ctx context.Context, method, u string) (*http.Response, error) {
+	backoffs := [...]time.Duration{150 * time.Millisecond, 400 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		resp, err := l.do(ctx, method, u)
+		if err == nil {
+			return resp, nil
+		}
+		if ctx.Err() != nil || attempt >= len(backoffs) {
+			return nil, err
+		}
+		var status *httpStatusError
+		if errors.As(err, &status) && !retryableStatus(status.Code) {
+			return nil, err
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (l *Library) do(ctx context.Context, method, u string) (*http.Response, error) {
